@@ -76,7 +76,7 @@ Qoder Desktop 刷新额度接口（仅在 Qoder 运行时）
         │              + addOnQuota + Σ dedicatedResourcePackages
         ▼
 ③ 资格闸：登录必须是团队账号（userType=teams）
-   且本月已发放上限 cap < 20000
+   且 cap + 2000 ≤ 20000（即 cap ≤ 18000）
         │ 否 → idle（记一条原因，绝不申请）
         ▼ 是
 ≤ 150 ? ── 否 ──▶ idle（继续观察）
@@ -100,8 +100,9 @@ triggered → dispatched ──▶ apply/apply-pku.mjs（Edge/CDP 自动填表 �
 - **登录必须是团队账号**：只看快照里的 `userType`，默认只接受 `teams`（`personal_standard`、`personal_professional`、
   `personal_professional_trial`、`invalid` 一律不触发，并在 `state.json` 的 `note` 里写明原因）。
   个人登录没有机构共享包，去门户申请既不合适也不会生效。
-- **每月上限 20000 credits**：`cap`（各池 `cap` 之和）就是本月累计已发放的额度，每批 +2000 地增长；
-  达到或超过 `limits.monthlyCap`（默认 20000）后不再申请，即使余额已经很低。
+- **每月上限 20000 credits**：`cap`（各池 `cap` 之和）就是本月累计已发放的额度，每批固定 +2000。
+  门槛是 `cap + grantSize > monthlyCap` 就不再申请，即 cap 到 18000 时还能拿最后一组（18000 + 2000 = 20000），
+  超过 18000（例如实测的 19250）就再也没有整组空间，本月不再申请，即使余额已经很低。
   新计费周期 `expiresAt` 变化时服务端会重置 cap，状态机也随之复位，于是又能正常申请。
 
 两道闸只拦“新申请”：已经发出（`dispatched`）或已完成（`submitted`）的提交不会被撤销。
@@ -139,7 +140,7 @@ triggered → dispatched ──▶ apply/apply-pku.mjs（Edge/CDP 自动填表 �
    node monitor/credit-watch.mjs --tick         REM 跑一次调度 tick（单次，不提交）
    node monitor/credit-watch.mjs --tick --burst REM 跑一次 40 秒爆发（单次检查仍不提交）
    node monitor/credit-watch.mjs --once --dry-run REM 只报告不派发
-   node monitor/test-watcher.mjs                 REM 离线测试（61 项）
+   node monitor/test-watcher.mjs                 REM 离线测试（66 项）
    node apply/apply-pku.mjs --verify-click        REM 验证自动点击（拦截提交，不产生申请）
    ```
 
@@ -188,7 +189,8 @@ node apply/apply-pku.mjs --dry-run
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
 | `threshold` | `150` | 触发阈值（有效剩余 credits） |
-| `limits.monthlyCap` | `20000` | 每个额度周期的发放上限；`cap` 达到它后不再申请 |
+| `limits.monthlyCap` | `20000` | 每个额度周期的发放总上限 |
+| `limits.grantSize` | `2000` | 每批发放量；`cap + grantSize > monthlyCap` 时不再申请 |
 | `guard.allowedUserTypes` | `["teams"]` | 允许触发申请的登录类型；个人账号（`personal_*`）一律不申请 |
 | `burst.intervalMs` | `5000` | 短爆发的采样间隔（每 5 秒看一次日志） |
 | `burst.durationMs` | `40000` | 短爆发持续多久后退出（40 秒，留 20 秒余量给下一轮 tick） |

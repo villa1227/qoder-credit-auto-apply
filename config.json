@@ -15,7 +15,8 @@
     "resubmitCooldownMs": 21600000
   },
   "limits": {
-    "monthlyCap": 20000
+    "monthlyCap": 20000,
+    "grantSize": 2000
   },
   "paths": {
     "applyScript": "apply/apply-pku.mjs",

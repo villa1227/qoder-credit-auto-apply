@@ -369,14 +369,31 @@ check('team login applies after a personal login', Boolean(state().dispatchedAt)
 await waitForStage('submitted');
 check('team login application reaches submitted', state().stage === 'submitted', JSON.stringify(state()));
 
-// 20) the monthly ceiling: once the cap signal reaches 20000, no more applications
-//     are made even though the balance is low.
+// 20) the monthly ceiling is reached as soon as another full 2000-credit grant
+//     would not fit. 19250 is above 18000, so the last full group is already
+//     impossible for the rest of this cycle.
+resetState();
+writeSnapshot(90, 1798214400000, 19250, 'teams');
+runWatcher();
+check('monthly grant limit stops the application', !state().dispatchedAt, JSON.stringify(state()));
+check('monthly grant limit noted', String(state().note).includes('monthly grant limit'), JSON.stringify(state()));
+check('monthly grant limit recorded in the state', state().capSignal === 19250, JSON.stringify(state()));
+
+// 20b) at exactly 18000 one last 2000 group still fits (18000 + 2000 = 20000).
+resetState();
+writeSnapshot(90, 1798214400000, 18000, 'teams');
+runWatcher();
+check('the last full grant at 18000 still dispatches', Boolean(state().dispatchedAt), JSON.stringify(state()));
+await waitForStage('submitted');
+check('the 18000 application reaches submitted', state().stage === 'submitted', JSON.stringify(state()));
+check('dispatch records the 18000 cap level', state().appliedCap === 18000, JSON.stringify(state()));
+
+// 20c) and the hard ceiling itself still blocks.
 resetState();
 writeSnapshot(90, 1798214400000, 20000, 'teams');
 runWatcher();
-check('monthly cap stops the application', !state().dispatchedAt, JSON.stringify(state()));
-check('monthly cap noted', String(state().note).includes('monthly cap'), JSON.stringify(state()));
-check('monthly cap recorded in the state', state().capSignal === 20000, JSON.stringify(state()));
+check('the hard monthly cap stops the application', !state().dispatchedAt, JSON.stringify(state()));
+check('the hard monthly cap is noted', String(state().note).includes('monthly grant limit'), JSON.stringify(state()));
 
 // 21) a trigger that has not been dispatched is demoted when the login turns
 //     personal before the submission starts.

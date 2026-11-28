@@ -90,6 +90,9 @@ function loadConfig() {
   config.limits.monthlyCap = Number(
     process.env.QODER_CREDIT_MONTHLY_CAP ?? config.limits.monthlyCap ?? 20000,
   );
+  config.limits.grantSize = Number(
+    process.env.QODER_CREDIT_GRANT_SIZE ?? config.limits.grantSize ?? 2000,
+  );
   return config;
 }
 
@@ -558,15 +561,17 @@ async function evaluate(config, options = {}) {
   const userType = String(qoderUsage.userType ?? 'unknown').toLowerCase();
   const allowedUserTypes = config.guard?.allowedUserTypes ?? ['teams'];
   const accountEligible = allowedUserTypes.includes(userType);
-  // The monthly ceiling: the sum of the pools' "cap" grows by one grant per
-  // approved application, so a value at or above the ceiling means the
-  // organization will not add anything else in this cycle.
+  // Grants arrive in fixed groups (2000 credits each). The monthly ceiling is
+  // 20000, so at cap=18000 one last 2000 group still fits, but anything above
+  // 18000 (e.g. the 19250 we have seen) cannot receive another full group and
+  // must stop until the next cycle resets the cap.
   const monthlyCap = Number(config.limits?.monthlyCap ?? 20000);
-  const capReached = monthlyCap > 0 && Number.isFinite(capNow) && capNow >= monthlyCap;
+  const grantSize = Number(config.limits?.grantSize ?? 2000);
+  const capReached = monthlyCap > 0 && Number.isFinite(capNow) && capNow + grantSize > monthlyCap;
   const gateReason = !accountEligible
     ? `login state is ${userType}, not ${allowedUserTypes.join('/')} - no application`
     : capReached
-      ? `monthly cap reached (${capNow}/${monthlyCap} credits) - no application`
+      ? `monthly grant limit reached (cap ${capNow} + ${grantSize} > ${monthlyCap}) - no application`
       : null;
 
   // New quota cycle -> reset the state machine so a new application becomes possible.
