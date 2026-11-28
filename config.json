@@ -14,6 +14,9 @@
     "dispatchRetryMs": 600000,
     "resubmitCooldownMs": 21600000
   },
+  "limits": {
+    "monthlyCap": 20000
+  },
   "paths": {
     "applyScript": "apply/apply-pku.mjs",
     "monitorScript": "monitor/credit-watch.mjs"
@@ -24,7 +27,10 @@
       "Qoder CN.exe",
       "Qoder.exe"
     ],
-    "logActivityFallbackMinutes": 10
+    "logActivityFallbackMinutes": 10,
+    "allowedUserTypes": [
+      "teams"
+    ]
   },
   "browser": {
     "port": 9333,

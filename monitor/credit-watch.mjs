@@ -78,6 +78,18 @@ function loadConfig() {
   config.guard.processNames = process.env.QODER_CREDIT_GUARD_PROCESSES
     ? process.env.QODER_CREDIT_GUARD_PROCESSES.split(',').map((s) => s.trim()).filter(Boolean)
     : (config.guard.processNames ?? ['Qoder CN.exe', 'Qoder.exe']);
+  // Only an organizational (team) account is eligible: the portal application
+  // tops up the shared resource package, which a personal login does not have.
+  config.guard.allowedUserTypes = process.env.QODER_CREDIT_ALLOWED_USER_TYPES
+    ? process.env.QODER_CREDIT_ALLOWED_USER_TYPES.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+    : (config.guard.allowedUserTypes ?? ['teams']).map((s) => String(s).toLowerCase());
+  // The organization caps how much may be granted in one quota cycle (month).
+  // The cap signal is the sum of every pool's "cap" and grows by one grant per
+  // approved application, so "cap >= monthlyCap" means the ceiling was hit.
+  config.limits = config.limits ?? {};
+  config.limits.monthlyCap = Number(
+    process.env.QODER_CREDIT_MONTHLY_CAP ?? config.limits.monthlyCap ?? 20000,
+  );
   return config;
 }
 
@@ -141,6 +153,8 @@ function loadState(stateFile = STATE_FILE) {
       appliedAt: null,
       applicationId: null,
       appliedCap: null,
+      userType: null,
+      capSignal: null,
       lastError: null,
       note: null,
     };
@@ -538,6 +552,22 @@ async function evaluate(config, options = {}) {
   const cycleExpiresAtIso = Number.isFinite(qoderUsage.expiresAt)
     ? new Date(qoderUsage.expiresAt).toISOString()
     : 'unknown';
+  // Only an organizational (team) login is eligible. "personal_professional",
+  // "personal_standard", "invalid" (not signed in) and friends have no shared
+  // resource package, so applying on the portal would be pointless or wrong.
+  const userType = String(qoderUsage.userType ?? 'unknown').toLowerCase();
+  const allowedUserTypes = config.guard?.allowedUserTypes ?? ['teams'];
+  const accountEligible = allowedUserTypes.includes(userType);
+  // The monthly ceiling: the sum of the pools' "cap" grows by one grant per
+  // approved application, so a value at or above the ceiling means the
+  // organization will not add anything else in this cycle.
+  const monthlyCap = Number(config.limits?.monthlyCap ?? 20000);
+  const capReached = monthlyCap > 0 && Number.isFinite(capNow) && capNow >= monthlyCap;
+  const gateReason = !accountEligible
+    ? `login state is ${userType}, not ${allowedUserTypes.join('/')} - no application`
+    : capReached
+      ? `monthly cap reached (${capNow}/${monthlyCap} credits) - no application`
+      : null;
 
   // New quota cycle -> reset the state machine so a new application becomes possible.
   if (state.cycleKey !== null && state.cycleKey !== cycleKey) {
@@ -559,6 +589,8 @@ async function evaluate(config, options = {}) {
   state.cycleKey = cycleKey;
   state.effectiveRemaining = effective;
   state.breakdown = breakdown;
+  state.userType = userType;
+  state.capSignal = Number.isFinite(capNow) ? capNow : null;
   state.snapshotAt = snapshot.timestamp;
   state.lastCheckedAt = new Date().toISOString();
 
@@ -587,6 +619,26 @@ async function evaluate(config, options = {}) {
     return { ok: true, effective, breakdown, stale: true, stage: state.stage };
   }
 
+  // Eligibility gate: a personal login or an exhausted monthly ceiling may
+  // never cause a new application, no matter how low the balance is. A trigger
+  // that has not been dispatched yet is demoted; a submission already in flight
+  // or finished is left untouched - the gate only stops *new* applications.
+  if (below && gateReason) {
+    let changed = false;
+    if (state.stage === 'triggered') {
+      state.stage = 'idle';
+      state.triggeredAt = null;
+      changed = true;
+    }
+    if (state.note !== gateReason) {
+      state.note = gateReason;
+      changed = true;
+    }
+    if (changed) mergeSave(state, config.stateFile);
+    if (changed || !quiet) log(`${gateReason} (effective ${effective} <= ${threshold})`);
+    return { ok: true, effective, breakdown, below: true, stage: state.stage, gated: true };
+  }
+
   if (!below) {
     if (state.stage !== 'idle') {
       const wasSubmitted = state.stage === 'submitted';
@@ -595,7 +647,7 @@ async function evaluate(config, options = {}) {
         ? 'credits replenished - re-armed, the next shortage applies again'
         : null;
       if (wasSubmitted) {
-        log('credits replenished above the threshold - re-armed (no monthly application limit)');
+        log('credits replenished above the threshold - re-armed (the monthly cap is checked separately)');
       }
       // "submitted" is only terminal while the shortage it answered is still
       // current. Once the balance recovered, the downgrade to "idle" must win.

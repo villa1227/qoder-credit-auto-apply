@@ -75,6 +75,10 @@ Qoder Desktop 刷新额度接口（仅在 Qoder 运行时）
         │     有效剩余 = userQuota + orgResourcePackage(available)
         │              + addOnQuota + Σ dedicatedResourcePackages
         ▼
+③ 资格闸：登录必须是团队账号（userType=teams）
+   且本月已发放上限 cap < 20000
+        │ 否 → idle（记一条原因，绝不申请）
+        ▼ 是
 ≤ 150 ? ── 否 ──▶ idle（继续观察）
         │ 是
         ▼
@@ -90,6 +94,17 @@ triggered → dispatched ──▶ apply/apply-pku.mjs（Edge/CDP 自动填表 �
 > 只有看到弹窗关闭 + 成功提示 / 页面跳走，才会记 `submitted`；表单还停在页面上则记 `failed` 并自动重试。
 
 **有效剩余不是单个额度包**：个人包经常已经耗尽而机构共享包还有余额，因此阈值必须按各池之和计算，否则个人包一归零就会误触发申请。
+
+**两道资格闸（不满足就一次都不申请）**：
+
+- **登录必须是团队账号**：只看快照里的 `userType`，默认只接受 `teams`（`personal_standard`、`personal_professional`、
+  `personal_professional_trial`、`invalid` 一律不触发，并在 `state.json` 的 `note` 里写明原因）。
+  个人登录没有机构共享包，去门户申请既不合适也不会生效。
+- **每月上限 20000 credits**：`cap`（各池 `cap` 之和）就是本月累计已发放的额度，每批 +2000 地增长；
+  达到或超过 `limits.monthlyCap`（默认 20000）后不再申请，即使余额已经很低。
+  新计费周期 `expiresAt` 变化时服务端会重置 cap，状态机也随之复位，于是又能正常申请。
+
+两道闸只拦“新申请”：已经发出（`dispatched`）或已完成（`submitted`）的提交不会被撤销。
 
 ---
 
@@ -124,7 +139,7 @@ triggered → dispatched ──▶ apply/apply-pku.mjs（Edge/CDP 自动填表 �
    node monitor/credit-watch.mjs --tick         REM 跑一次调度 tick（单次，不提交）
    node monitor/credit-watch.mjs --tick --burst REM 跑一次 40 秒爆发（单次检查仍不提交）
    node monitor/credit-watch.mjs --once --dry-run REM 只报告不派发
-   node monitor/test-watcher.mjs                 REM 离线测试（51 项）
+   node monitor/test-watcher.mjs                 REM 离线测试（61 项）
    node apply/apply-pku.mjs --verify-click        REM 验证自动点击（拦截提交，不产生申请）
    ```
 
@@ -156,7 +171,7 @@ node apply/apply-pku.mjs --dry-run
 | `submitted` | 上一笔申请已提交，等额度到账 |
 | `failed` | 提交失败，按重试规则 10 分钟后再试 |
 
-**没有"每个额度周期只能申请一次"的限制**——只要有效剩余跌破 `threshold`，就可以申请。为此状态机会自动重新武装：
+**没有"每个额度周期只能申请一次"的限制**——只要有效剩余跌破 `threshold`，就可以申请（受上面两道资格闸约束）。为此状态机会自动重新武装：
 
 - 申请提交后处于 `submitted`，此时**不会**每次检查都重复提交；
 - 额度补回来后余额**涨回阈值以上** → 状态机复位成 `idle`，下次再跌破阈值立刻再申请一笔；
@@ -173,6 +188,8 @@ node apply/apply-pku.mjs --dry-run
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
 | `threshold` | `150` | 触发阈值（有效剩余 credits） |
+| `limits.monthlyCap` | `20000` | 每个额度周期的发放上限；`cap` 达到它后不再申请 |
+| `guard.allowedUserTypes` | `["teams"]` | 允许触发申请的登录类型；个人账号（`personal_*`）一律不申请 |
 | `burst.intervalMs` | `5000` | 短爆发的采样间隔（每 5 秒看一次日志） |
 | `burst.durationMs` | `40000` | 短爆发持续多久后退出（40 秒，留 20 秒余量给下一轮 tick） |
 | `pollIntervalMs` | `60000` | 常驻模式（`--watch`，默认不用）下的轮询间隔 |

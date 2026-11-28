@@ -36,12 +36,12 @@ writeFileSync(
   'utf8',
 );
 
-function writeSnapshot(remaining, expiresAt, cap = 2000) {
+function writeSnapshot(remaining, expiresAt, cap = 2000, userType = 'teams') {
   const payload = {
     operation: 'account.getQuotaUsage',
     status: 200,
     qoderUsage: {
-      userType: 'teams',
+      userType,
       usageType: 'credits',
       expiresAt,
       isQuotaExceeded: false,
@@ -305,7 +305,7 @@ const burstHealthy = runTick(
     QODER_CREDIT_GUARD: '1',
     QODER_CREDIT_GUARD_PROCESSES: 'explorer.exe',
     QODER_CREDIT_BURST_INTERVAL_MS: '300',
-    QODER_CREDIT_BURST_DURATION_MS: '1600',
+    QODER_CREDIT_BURST_DURATION_MS: '4000',
   },
   ['--burst'],
 );
@@ -353,6 +353,40 @@ const closedElapsed = Date.now() - closedStart;
 check('burst with qoder closed exits immediately', closedElapsed < 3000, `${closedElapsed} ms`);
 check('burst with qoder closed does not dispatch', !state().dispatchedAt, JSON.stringify(state()));
 check('burst with qoder closed exits cleanly', burstClosed.status === 0, String(burstClosed.status));
+
+// 19) a personal login must never apply, no matter how low the balance is.
+resetState();
+writeSnapshot(90, 1798214400000, 2000, 'personal_professional');
+runWatcher();
+check('personal login does not dispatch', !state().dispatchedAt, JSON.stringify(state()));
+check('personal login noted', String(state().note).includes('login state'), JSON.stringify(state()));
+check('personal login recorded in the state', state().userType === 'personal_professional', JSON.stringify(state()));
+
+// 19b) ... and the very same shortage applies again once the team login is back.
+writeSnapshot(90, 1798214400000, 2000, 'teams');
+runWatcher();
+check('team login applies after a personal login', Boolean(state().dispatchedAt), JSON.stringify(state()));
+await waitForStage('submitted');
+check('team login application reaches submitted', state().stage === 'submitted', JSON.stringify(state()));
+
+// 20) the monthly ceiling: once the cap signal reaches 20000, no more applications
+//     are made even though the balance is low.
+resetState();
+writeSnapshot(90, 1798214400000, 20000, 'teams');
+runWatcher();
+check('monthly cap stops the application', !state().dispatchedAt, JSON.stringify(state()));
+check('monthly cap noted', String(state().note).includes('monthly cap'), JSON.stringify(state()));
+check('monthly cap recorded in the state', state().capSignal === 20000, JSON.stringify(state()));
+
+// 21) a trigger that has not been dispatched is demoted when the login turns
+//     personal before the submission starts.
+resetState();
+writeSnapshot(90, 1798214400000, 2000, 'teams');
+patchState({ stage: 'triggered', triggeredAt: new Date().toISOString(), note: 'threshold reached' });
+writeSnapshot(90, 1798214400000, 2000, 'personal_standard');
+runWatcher();
+check('a pending trigger is demoted for a personal login', state().stage === 'idle', JSON.stringify(state()));
+check('a demoted trigger does not dispatch', !state().dispatchedAt, JSON.stringify(state()));
 
 if (!process.env.KEEP_TMP) rmSync(TMP, { recursive: true, force: true });
 console.log(failures.length === 0 ? '\nALL TESTS PASSED' : `\nFAILED: ${failures.join(', ')}`);
