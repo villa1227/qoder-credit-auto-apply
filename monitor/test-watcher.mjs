@@ -163,6 +163,21 @@ runWatcher();
 check('healthy balance stays idle', state().stage === 'idle', JSON.stringify(state()));
 check('healthy balance not dispatched', !existsSync(LOCK));
 
+// 1b) the threshold is inclusive: exactly 250 credits still applies
+resetState();
+writeSnapshot(250, 1796054400000);
+runWatcher();
+check('balance equal to threshold dispatches', Boolean(state().dispatchedAt), JSON.stringify(state()));
+await waitForStage('submitted');
+check('balance equal to threshold reaches submitted', state().stage === 'submitted', JSON.stringify(state()));
+
+// 1c) one credit above the threshold is healthy again
+resetState();
+writeSnapshot(251, 1796054400000);
+runWatcher();
+check('balance above threshold stays idle', state().stage === 'idle', JSON.stringify(state()));
+check('balance above threshold does not dispatch', !state().dispatchedAt, JSON.stringify(state()));
+
 // 2) balance below threshold -> triggered + dispatched exactly once
 writeSnapshot(120, 1796054400000);
 runWatcher();
@@ -312,7 +327,7 @@ const burstHealthy = runTick(
 const burstLog = readFileSync(watchLogPath, 'utf8');
 const burstChecks = Number((burstLog.match(/\((\d+) checks in this burst\)/) ?? [])[1] ?? 0);
 check('burst polls several times', burstChecks >= 3, burstLog.slice(-300));
-const idleLines = (burstLog.match(/> threshold 150 - idle/g) ?? []).length;
+const idleLines = (burstLog.match(/> threshold 250 - idle/g) ?? []).length;
 check('burst logs an unchanged balance once', idleLines === 1, String(idleLines));
 check('burst with a healthy balance stays idle', state().stage === 'idle', JSON.stringify(state()));
 check('burst with a healthy balance does not dispatch', !state().dispatchedAt, JSON.stringify(state()));
@@ -394,6 +409,25 @@ writeSnapshot(90, 1798214400000, 20000, 'teams');
 runWatcher();
 check('the hard monthly cap stops the application', !state().dispatchedAt, JSON.stringify(state()));
 check('the hard monthly cap is noted', String(state().note).includes('monthly grant limit'), JSON.stringify(state()));
+
+// 20d) once the monthly ceiling is full, even a healthy balance stops the
+//      current burst after its first check instead of polling pointlessly.
+resetState();
+writeSnapshot(900, 1798214400000, 19250, 'teams');
+writeFileSync(watchLogPath, '', 'utf8');
+const burstFull = runTick(
+  {
+    QODER_CREDIT_GUARD: '1',
+    QODER_CREDIT_GUARD_PROCESSES: 'explorer.exe',
+    QODER_CREDIT_BURST_INTERVAL_MS: '300',
+    QODER_CREDIT_BURST_DURATION_MS: '5000',
+  },
+  ['--burst'],
+);
+const fullBurstLog = readFileSync(watchLogPath, 'utf8');
+check('full-month burst exits after one check', !fullBurstLog.includes('checks in this burst'), fullBurstLog.slice(-300));
+check('full-month burst does not dispatch', !state().dispatchedAt, JSON.stringify(state()));
+check('full-month burst exits cleanly', burstFull.status === 0, String(burstFull.status));
 
 // 21) a trigger that has not been dispatched is demoted when the login turns
 //     personal before the submission starts.

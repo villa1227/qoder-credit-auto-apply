@@ -51,7 +51,7 @@ function loadConfig() {
   if (process.env.QODER_CREDIT_MAX_SNAPSHOT_AGE_HOURS) {
     config.maxSnapshotAgeHours = Number(process.env.QODER_CREDIT_MAX_SNAPSHOT_AGE_HOURS);
   }
-  config.threshold = Number(config.threshold ?? 150);
+  config.threshold = Number(config.threshold ?? 250);
   config.pollIntervalMs = Number(config.pollIntervalMs ?? 60000);
   config.maxSnapshotAgeHours = Number(config.maxSnapshotAgeHours ?? 6);
   // The apply layer is a separate, replaceable program. The monitoring layer
@@ -568,11 +568,12 @@ async function evaluate(config, options = {}) {
   const monthlyCap = Number(config.limits?.monthlyCap ?? 20000);
   const grantSize = Number(config.limits?.grantSize ?? 2000);
   const capReached = monthlyCap > 0 && Number.isFinite(capNow) && capNow + grantSize > monthlyCap;
-  const gateReason = !accountEligible
+  const capGateReason = capReached
+    ? `monthly grant limit reached (cap ${capNow} + ${grantSize} > ${monthlyCap}) - no application`
+    : null;
+  const gateReason = capGateReason ?? (!accountEligible
     ? `login state is ${userType}, not ${allowedUserTypes.join('/')} - no application`
-    : capReached
-      ? `monthly grant limit reached (cap ${capNow} + ${grantSize} > ${monthlyCap}) - no application`
-      : null;
+    : null);
 
   // New quota cycle -> reset the state machine so a new application becomes possible.
   if (state.cycleKey !== null && state.cycleKey !== cycleKey) {
@@ -624,11 +625,14 @@ async function evaluate(config, options = {}) {
     return { ok: true, effective, breakdown, stale: true, stage: state.stage };
   }
 
-  // Eligibility gate: a personal login or an exhausted monthly ceiling may
-  // never cause a new application, no matter how low the balance is. A trigger
-  // that has not been dispatched yet is demoted; a submission already in flight
-  // or finished is left untouched - the gate only stops *new* applications.
-  if (below && gateReason) {
+  // Eligibility gate: a personal login may never cause a new application when
+  // the balance is low. An exhausted monthly ceiling stops the current run
+  // immediately, even if the remaining balance is still healthy: there is no
+  // further point in watching this cycle, but the scheduled task still starts
+  // normally next minute and can resume after the cap resets.
+  // A trigger that has not been dispatched yet is demoted; a submission already
+  // in flight or finished is left untouched - the gate only stops *new* work.
+  if (capGateReason || (below && gateReason)) {
     let changed = false;
     if (state.stage === 'triggered') {
       state.stage = 'idle';
@@ -640,8 +644,18 @@ async function evaluate(config, options = {}) {
       changed = true;
     }
     if (changed) mergeSave(state, config.stateFile);
-    if (changed || !quiet) log(`${gateReason} (effective ${effective} <= ${threshold})`);
-    return { ok: true, effective, breakdown, below: true, stage: state.stage, gated: true };
+    if (changed || !quiet) {
+      log(`${gateReason}${capGateReason ? ` (effective ${effective})` : ` (effective ${effective} <= ${threshold})`}`);
+    }
+    return {
+      ok: true,
+      effective,
+      breakdown,
+      below,
+      stage: state.stage,
+      gated: true,
+      stop: Boolean(capGateReason),
+    };
   }
 
   if (!below) {
@@ -888,7 +902,7 @@ async function main() {
         return;
       }
       result = await evaluate(config, { quietIdle: burst });
-      if (result.dispatched) break;
+      if (result.dispatched || result.stop) break;
       if (!burst || Date.now() + burstIntervalMs > deadline) break;
       await sleep(burstIntervalMs);
     }

@@ -589,7 +589,7 @@ async function main() {
   // The remaining credits come from the monitoring layer. 0 is a perfectly
   // meaningful value (the quota ran out completely), so only a missing or
   // unparsable value falls back to the threshold - a truthy check would turn
-  // "0 credits left" into "150 credits left" in the application reason.
+  // "0 credits left" into "250 credits left" in the application reason.
   const rawRemaining = process.env.REMAINING_CREDITS;
   const parsedRemaining = rawRemaining === undefined || rawRemaining === '' ? NaN : Number(rawRemaining);
   const remaining = Number.isFinite(parsedRemaining) ? parsedRemaining : Number(config.threshold ?? 0);

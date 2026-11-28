@@ -11,7 +11,7 @@
 - 检测方式：**被动** —— 只读 Qoder Desktop 自己写到本地的日志，不轮询接口、不产生任何 Agent 回合、**不消耗 credits**
 - 触发条件：**只有 Qoder Desktop 打开时才会监测**，Qoder 没开就什么都不做
 - 提交方式：本地脚本驱动 **Edge over CDP**（零 npm 依赖），自动填「剩余\<NNN\>credits」并点击「立即提交」
-- 默认阈值：有效剩余 ≤ **150 credits**
+- 默认阈值：有效剩余 ≤ **250 credits**
 
 ### 下载者须知（三步）
 
@@ -32,7 +32,7 @@
 credit-apply/
 ├── monitor/            ← 监控层：与学校无关，下载即可用
 │   ├── credit-watch.mjs    读本地日志 → 算有效剩余 → 阈值判定 → 调用 apply 层
-│   └── test-watcher.mjs    离线测试（28 项断言，不需要浏览器也不需要额度接口）
+│   └── test-watcher.mjs    离线测试（73 项断言，不需要浏览器也不需要额度接口）
 ├── apply/              ← 提交层：**你要按自己门户改的部分**
 │   ├── apply-pku.mjs       北大办事大厅实现（打开→申请→填事由→提交→回读）
 │   ├── browser-driver.mjs  极简 CDP 客户端（通用，零 npm 依赖）
@@ -75,18 +75,18 @@ Qoder Desktop 刷新额度接口（仅在 Qoder 运行时）
         │     有效剩余 = userQuota + orgResourcePackage(available)
         │              + addOnQuota + Σ dedicatedResourcePackages
         ▼
-③ 资格闸：登录必须是团队账号（userType=teams）
-   且 cap + 2000 ≤ 20000（即 cap ≤ 18000）
-        │ 否 → idle（记一条原因，绝不申请）
-        ▼ 是
-≤ 150 ? ── 否 ──▶ idle（继续观察）
+③ 资格闸
+   ├ 个人登录 → idle（记原因，绝不申请）
+   ├ cap + 2000 > 20000 → 当前 tick 立即结束（下一分钟仍照常启动）
+   ▼ 均通过
+≤ 250 ? ── 否 ──▶ idle（继续观察）
         │ 是
         ▼
 triggered → dispatched ──▶ apply/apply-pku.mjs（Edge/CDP 自动填表 → 点提交 → 勾选审批人 → 确认）→ submitted | failed
 ```
 
 > 为什么是「1 分钟一次 + 40 秒内每 5 秒」而不是简单的每分钟看一眼：Qoder 的额度快照是**成簇写入**的
-> （实测同一轮对话里每隔几秒连续几行，轮与轮之间可能隔几分钟甚至更久），余额从 150 以上掉到 0
+> （实测同一轮对话里每隔几秒连续几行，轮与轮之间可能隔几分钟甚至更久），余额从 250 以上掉到 0
 > 往往就发生在几秒之内。单次瞥一眼很容易错过，改成短爆发后采样粒度约 5 秒，
 > 同时仍然没有常驻进程 —— 爆发到点自己结束，Qoder 一关下一轮就立即退出。
 
@@ -103,7 +103,9 @@ triggered → dispatched ──▶ apply/apply-pku.mjs（Edge/CDP 自动填表 �
 - **每月上限 20000 credits**：`cap`（各池 `cap` 之和）就是本月累计已发放的额度，每批固定 +2000。
   门槛是 `cap + grantSize > monthlyCap` 就不再申请，即 cap 到 18000 时还能拿最后一组（18000 + 2000 = 20000），
   超过 18000（例如实测的 19250）就再也没有整组空间，本月不再申请，即使余额已经很低。
-  新计费周期 `expiresAt` 变化时服务端会重置 cap，状态机也随之复位，于是又能正常申请。
+  一旦检测到月度额度已满，当前这次监控检查会直接退出，不再继续 40 秒短爆发；但计划任务下一分钟仍照常启动，
+  所以新计费周期 cap 重置后会自动恢复监控和申请。已经发出（`dispatched`）或已完成（`submitted`）的提交不会被撤销。
+  新计费周期 `expiresAt` 变化时服务端会重置 cap，状态机也随之复位。
 
 两道闸只拦“新申请”：已经发出（`dispatched`）或已完成（`submitted`）的提交不会被撤销。
 
@@ -188,7 +190,7 @@ node apply/apply-pku.mjs --dry-run
 
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
-| `threshold` | `150` | 触发阈值（有效剩余 credits） |
+| `threshold` | `250` | 触发阈值（有效剩余 credits，达到或低于此值才申请） |
 | `limits.monthlyCap` | `20000` | 每个额度周期的发放总上限 |
 | `limits.grantSize` | `2000` | 每批发放量；`cap + grantSize > monthlyCap` 时不再申请 |
 | `guard.allowedUserTypes` | `["teams"]` | 允许触发申请的登录类型；个人账号（`personal_*`）一律不申请 |
@@ -223,7 +225,7 @@ node apply/apply-pku.mjs --dry-run
   不额外请求接口，所以延迟的物理下限就是 Qoder 刷新快照的节奏。
   每轮爆发覆盖 40 秒、每 5 秒看一次，因此快照落在覆盖区间内时最多 5 秒就能发现；
   落在两轮之间的 ~20 秒空档里，则要等下一轮。实测 Qoder 在对话中每隔几秒连续写几行，
-  对话之间可能隔几分钟甚至更久；真正危险的是「一轮对话里余额从 150+ 直接掉到 0」，
+  对话之间可能隔几分钟甚至更久；真正危险的是「一轮对话里余额从 250+ 直接掉到 0」，
   这种下跌一定伴随连续写入，正是爆发能抓住的场景。
 
 - **应用目录可以是任意路径，含中文也没问题**（实测：计划任务直接调用 node 时中文脚本路径正常，`conhost --headless` 同样正常）。搬迁用一条命令：

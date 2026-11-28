@@ -32,7 +32,7 @@ $monitor = Join-Path $base 'monitor\credit-watch.mjs'
 if (-not (Test-Path $monitor)) { throw "monitor script not found: $monitor" }
 
 # How often the scheduled tick wakes up. Qoder writes its quota snapshot in
-# short second-level bursts, and the balance can fall from "just above 150"
+# short second-level bursts, and the balance can fall from "just above 250"
 # to 0 inside one such burst, so a single look per minute would miss it.
 # Each wake-up therefore runs a short burst: --burst re-reads the log every
 # few seconds for ~40 seconds (config.json "burst"), then exits. That gives a

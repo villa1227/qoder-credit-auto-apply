@@ -1,5 +1,5 @@
 {
-  "threshold": 150,
+  "threshold": 250,
   "pollIntervalMs": 60000,
   "burst": {
     "intervalMs": 5000,
