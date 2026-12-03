@@ -10,6 +10,13 @@
  * full normalized quota JSON into its local log as a "用量响应摘要" line. We only read that
  * file locally - no polling of the quota API, no LLM turn, no credit cost.
  *
+ * Since Qoder 0.6 that line is written on demand rather than per turn, so an old
+ * line is a blind spot and must never trigger an application. Qoder also keeps
+ * the credits it charged for every turn in main.sqlite (chat_session_messages.
+ * turn_credits); it is read locally, read-only, to tell "nothing was consumed"
+ * from "credits are burning and we cannot see the balance". That ledger only
+ * drives the alert (tray notification + watch.log + state.json), never a trigger.
+ *
  * Usage:
  *   node monitor/credit-watch.mjs --tick           # scheduled entry point (see below)
  *   node monitor/credit-watch.mjs --once           # single evaluation, prints the verdict
@@ -18,6 +25,7 @@
  *   node monitor/credit-watch.mjs --reset          # reset the state machine to idle
  *   node monitor/credit-watch.mjs --mark <stage> [--application-id x] [--note x]
  *   node monitor/credit-watch.mjs --once --dry-run # never dispatch, only report
+ *   node monitor/credit-watch.mjs --alert-test     # send one test notification
  *
  * --tick is what the scheduled task runs every couple of minutes: it first
  * checks whether Qoder Desktop is actually running and only then looks at the
@@ -27,6 +35,9 @@ import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, openSyn
 import { join, dirname, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+
+const nodeRequire = createRequire(import.meta.url);
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 // The application root is the parent of this folder (monitor/ and apply/ are
@@ -53,7 +64,42 @@ function loadConfig() {
   }
   config.threshold = Number(config.threshold ?? 250);
   config.pollIntervalMs = Number(config.pollIntervalMs ?? 60000);
-  config.maxSnapshotAgeHours = Number(config.maxSnapshotAgeHours ?? 6);
+  config.maxSnapshotAgeHours = Number(config.maxSnapshotAgeHours ?? 1);
+  // Blind-spot detection. Qoder only writes a quota snapshot into its log when
+  // it feels like refreshing (startup, the usage panel, a diagnostic query), so
+  // a silent log does not mean "plenty of credits" - it means "we cannot see".
+  // Qoder also keeps a local per-turn credit ledger in its own sqlite database,
+  // which is read here purely to tell "nothing was consumed" apart from "the
+  // monitor went blind while credits were burning". The ledger never decides an
+  // application on its own; it only decides whether to raise an alert.
+  config.ledger = config.ledger ?? {};
+  config.ledger.enabled = process.env.QODER_CREDIT_LEDGER
+    ? process.env.QODER_CREDIT_LEDGER !== '0'
+    : config.ledger.enabled !== false;
+  config.ledger.dbFile = process.env.QODER_CREDIT_LEDGER_DB || config.ledger.dbFile || null;
+  config.alert = config.alert ?? {};
+  config.alert.enabled = process.env.QODER_CREDIT_ALERT
+    ? process.env.QODER_CREDIT_ALERT !== '0'
+    : config.alert.enabled !== false;
+  config.alert.toast = process.env.QODER_CREDIT_ALERT_TOAST
+    ? process.env.QODER_CREDIT_ALERT_TOAST !== '0'
+    : config.alert.toast !== false;
+  // How far behind the baseline may drift before the monitor calls it a blind
+  // spot (minutes). Kept below maxSnapshotAgeHours so the nudge arrives while
+  // there is still room to open the usage panel.
+  config.alert.staleMinutes = Number(
+    process.env.QODER_CREDIT_ALERT_STALE_MINUTES ?? config.alert.staleMinutes ?? 40,
+  );
+  // Alerting is skipped while the local ledger shows no meaningful consumption
+  // since the baseline: an idle evening is not a blind spot.
+  config.alert.creditFloor = Number(
+    process.env.QODER_CREDIT_ALERT_CREDIT_FLOOR ?? config.alert.creditFloor ?? 40,
+  );
+  config.alert.turnFloor = Number(process.env.QODER_CREDIT_ALERT_TURN_FLOOR ?? config.alert.turnFloor ?? 2);
+  // The same kind of alert is not repeated within this window.
+  config.alert.throttleMinutes = Number(
+    process.env.QODER_CREDIT_ALERT_THROTTLE_MINUTES ?? config.alert.throttleMinutes ?? 180,
+  );
   // The apply layer is a separate, replaceable program. The monitoring layer
   // only knows its path and hands over the remaining credits through the
   // REMAINING_CREDITS environment variable.
@@ -158,6 +204,10 @@ function loadState(stateFile = STATE_FILE) {
       appliedCap: null,
       userType: null,
       capSignal: null,
+      lastAlertAt: null,
+      lastAlertKind: null,
+      lastStaleAt: null,
+      alert: null,
       lastError: null,
       note: null,
     };
@@ -291,8 +341,8 @@ function log(...args) {
   }
 }
 
-/** Locate the newest Qoder Desktop log directory that contains main.log. */
-function findLatestLogFile(config) {
+/** Every Qoder main.log that exists, newest first. */
+function listLogCandidates(config) {
   const roots = [];
   if (config.logDir) roots.push(config.logDir);
   else {
@@ -317,9 +367,35 @@ function findLatestLogFile(config) {
       }
     }
   }
-  if (candidates.length === 0) return null;
   candidates.sort((a, b) => b.mtime - a.mtime);
-  return candidates[0];
+  return candidates;
+}
+
+function findLatestLogFile(config) {
+  return listLogCandidates(config)[0] ?? null;
+}
+
+/**
+ * Newest quota snapshot, looking past the current session when it has none.
+ *
+ * Qoder restarts create a new log directory, and the usage snapshot only lands
+ * in whichever session happened to refresh the quota. A snapshot can never be
+ * newer than its file's modification time, so older sessions outside the
+ * freshness window are skipped without being read.
+ */
+function findQuotaSnapshot(config) {
+  const candidates = listLogCandidates(config);
+  if (!candidates.length) return { entry: null, snapshot: null };
+  const entry = candidates[0];
+  const snapshot = readQuotaSnapshot(entry.file);
+  if (snapshot) return { entry, snapshot };
+  const horizon = Date.now() - config.maxSnapshotAgeHours * 3600 * 1000;
+  for (const older of candidates.slice(1, 6)) {
+    if (older.mtime < horizon) break;
+    const back = readQuotaSnapshot(older.file, 2 * 1024 * 1024);
+    if (back) return { entry: older, snapshot: back };
+  }
+  return { entry, snapshot: null };
 }
 
 /** Read the tail of a log file and return the newest quota snapshot. */
@@ -356,6 +432,126 @@ function readQuotaSnapshot(logFile) {
 
 const num = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Where Qoder keeps its own accounting of credits spent per turn.
+ *
+ * The database sits next to the logs directory inside the Qoder profile, and it
+ * grows while Agent turns run. It is opened strictly read-only; nothing is ever
+ * written to it, and no network request is made - this stays a passive source.
+ */
+function ledgerDbPath(config) {
+  if (config.ledger?.dbFile) return config.ledger.dbFile;
+  if (config.logDir) {
+    // .../com.qodercn.app.stable/logs/<session> -> .../com.qodercn.app.stable
+    const profile = dirname(dirname(config.logDir));
+    const candidate = join(profile, 'main.sqlite');
+    if (existsSync(candidate)) return candidate;
+  }
+  const appData = process.env.APPDATA;
+  if (appData) {
+    const candidate = join(appData, 'com.qodercn.app.stable', 'main.sqlite');
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+/** One sqlite read per baseline snapshot: a burst re-checks every few seconds. */
+let ledgerCache = { key: null, value: null };
+
+/**
+ * Credits Qoder recorded locally after `sinceMs`, plus how many turns that
+ * covers. Returns { available: false } when the ledger cannot be read, which
+ * must never break the monitoring path.
+ */
+function readLedger(config, sinceMs) {
+  if (!config.ledger?.enabled) return { available: false, spent: 0, turns: 0 };
+  const key = `${sinceMs}`;
+  if (ledgerCache.key === key) return ledgerCache.value;
+  const empty = { available: false, spent: 0, turns: 0 };
+  let value = empty;
+  try {
+    const file = ledgerDbPath(config);
+    if (file && Number.isFinite(sinceMs)) {
+      // Imported lazily: node:sqlite needs a recent Node, and a watcher that
+      // cannot read the ledger still works exactly as before.
+      const { DatabaseSync } = nodeRequire('node:sqlite');
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        const row = db
+          .prepare(
+            'select coalesce(sum(turn_credits), 0) as spent, count(*) as turns'
+            + ' from chat_session_messages'
+            + ' where turn_credits is not null and created_at > ?',
+          )
+          .get(sinceMs);
+        value = {
+          available: true,
+          spent: Math.max(0, num(row?.spent)),
+          turns: num(row?.turns),
+        };
+      } finally {
+        db.close();
+      }
+    }
+  } catch (error) {
+    value = { available: false, spent: 0, turns: 0, error: String(error?.message ?? error) };
+  }
+  ledgerCache = { key, value };
+  return value;
+}
+
+/**
+ * A tray balloon, used when the monitor realises it has gone blind. It is
+ * spawned detached so the scheduled tick never waits on the desktop, and the
+ * texts travel through the environment so no quoting or injection is possible.
+ */
+async function showToast(title, text) {
+  const { spawn } = await import('node:child_process');
+  const script = [
+    'Add-Type -AssemblyName System.Windows.Forms',
+    'Add-Type -AssemblyName System.Drawing',
+    '$n = New-Object System.Windows.Forms.NotifyIcon',
+    '$n.Icon = [System.Drawing.SystemIcons]::Information',
+    '$n.Visible = $true',
+    '$n.ShowBalloonTip(20000, [Environment]::GetEnvironmentVariable("QODER_ALERT_TITLE"), [Environment]::GetEnvironmentVariable("QODER_ALERT_TEXT"), [System.Windows.Forms.ToolTipIcon]::Warning)',
+    'Start-Sleep -Seconds 21',
+    '$n.Dispose()',
+  ].join('; ');
+  const child = spawn(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', script],
+    {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, QODER_ALERT_TITLE: title, QODER_ALERT_TEXT: text },
+    },
+  );
+  child.unref();
+  return { pid: child.pid };
+}
+
+/**
+ * Raise a blind-spot alert at most once per kind per throttle window. Returns
+ * true when the alert was newly raised, so callers can report state changes.
+ */
+function raiseAlert(config, state, kind, message, details = {}) {
+  state.alert = { kind, message, at: new Date().toISOString(), ...details };
+  if (!config.alert?.enabled) return false;
+  const lastAt = state.lastAlertAt ? Date.parse(state.lastAlertAt) : 0;
+  const throttled = Number(config.alert.throttleMinutes ?? 180) * 60 * 1000;
+  if (state.lastAlertKind === kind && lastAt && Date.now() - lastAt < throttled) return false;
+  state.lastAlertKind = kind;
+  state.lastAlertAt = new Date().toISOString();
+  log(`ALERT[${kind}] ${message}`);
+  if (config.alert.toast !== false) {
+    showToast('Qoder 额度监控', message).catch(() => {
+      /* a missing desktop notification must not stop monitoring */
+    });
+  }
+  return true;
+}
 
 /**
  * Effective remaining credits. The quota response may carry several pools; the log encodes
@@ -534,15 +730,37 @@ async function dispatchApply(config, state, snapshotInfo) {
 
 async function evaluate(config, options = {}) {
   const state = loadState(config.stateFile);
-  const entry = findLatestLogFile(config);
+  // Where the last trustworthy baseline came from, used to bound the blind-spot
+  // check when the current log carries no snapshot at all.
+  const lastKnownBaseline = state.snapshotAt ? Date.parse(state.snapshotAt) : 0;
+  const { entry, snapshot } = findQuotaSnapshot(config);
   if (!entry) {
     log('no main.log found under', config.logDir || 'default logs dir');
     return { ok: false, reason: 'no-log' };
   }
-  const snapshot = readQuotaSnapshot(entry.file);
   if (!snapshot) {
+    // No quota baseline anywhere: nothing can be judged, so no application may
+    // be invented. That is only worth a notification while credits are actually
+    // being spent - an idle Qoder simply has nothing to report.
+    const since = lastKnownBaseline || Date.now() - 60 * 60 * 1000;
+    const ledger = readLedger(config, since);
     log('no quota snapshot found in', entry.file);
-    return { ok: false, reason: 'no-snapshot' };
+    state.note = 'no usage baseline in the Qoder log';
+    if (
+      ledger.available
+      && (ledger.spent >= (config.alert?.creditFloor ?? 40) || ledger.turns >= (config.alert?.turnFloor ?? 2))
+    ) {
+      raiseAlert(
+        config,
+        state,
+        'no-baseline',
+        `Qoder 已消耗约 ${Math.round(ledger.spent)} credits（${ledger.turns} 回合）但没有额度基线，`
+        + '无法判断是否该自动申请。请打开一次「我的用量」面板刷新额度。',
+        { spent: Math.round(ledger.spent), turns: ledger.turns },
+      );
+    }
+    mergeSave(state, config.stateFile);
+    return { ok: false, reason: 'no-snapshot', blind: true, ledger };
   }
   const qoderUsage = snapshot.parsed?.qoderUsage;
   if (!qoderUsage) {
@@ -615,14 +833,52 @@ async function evaluate(config, options = {}) {
   const capAdvanced =
     Number.isFinite(state.appliedCap) && Number.isFinite(capNow) && capNow > state.appliedCap;
 
-  // Freshness guard: never trigger on a stale snapshot.
-  const snapshotAgeMs = snapshot.timestamp ? Date.now() - Date.parse(snapshot.timestamp) : Infinity;
+  // Freshness guard: never trigger on a stale snapshot. Qoder refreshes the
+  // usage line on its own accord (startup, the usage panel, a diagnostic call),
+  // not on a schedule, so an ageing baseline is a blind spot rather than a
+  // reading - and the local turn ledger says how dangerous that blind spot is.
+  const baselineMs = snapshot.timestamp ? Date.parse(snapshot.timestamp) : NaN;
+  const snapshotAgeMs = Number.isFinite(baselineMs) ? Date.now() - baselineMs : Infinity;
   const stale = snapshotAgeMs > config.maxSnapshotAgeHours * 3600 * 1000;
   if (stale) {
-    state.note = `snapshot stale (${Math.round(snapshotAgeMs / 60000)} min old)`;
-    log(`snapshot is stale (${Math.round(snapshotAgeMs / 60000)} min) - not triggering`);
+    const ageMin = Math.round(snapshotAgeMs / 60000);
+    const ledger = Number.isFinite(baselineMs)
+      ? readLedger(config, baselineMs)
+      : { available: false, spent: 0, turns: 0 };
+    const estimate = ledger.available
+      ? Math.max(0, Math.round(effective - ledger.spent))
+      : null;
+    state.note = `snapshot stale (${ageMin} min old) - not triggering`;
+    state.lastStaleAt = new Date().toISOString();
+    log(`snapshot is stale (${ageMin} min) - not triggering`);
+    // Credits spent since the baseline are invisible to it, so this is a real
+    // blind spot rather than an idle editor. Say so, once per throttle window.
+    if (
+      ledger.available
+      && (ledger.spent >= (config.alert?.creditFloor ?? 40) || ledger.turns >= (config.alert?.turnFloor ?? 2))
+    ) {
+      const risk = estimate !== null && estimate <= threshold
+        ? `估算剩余 ${estimate} 已达申请线 ${threshold}，但基线过旧不会自动申请`
+        : `估算剩余约 ${estimate ?? '?'}`;
+      raiseAlert(
+        config,
+        state,
+        'blind-spot',
+        `额度基线已 ${ageMin} 分钟未更新，期间本地已消耗 ${Math.round(ledger.spent)} credits（${ledger.turns} 回合），${risk}。`
+        + '请打开一次「我的用量」面板刷新。',
+        { ageMin, spent: Math.round(ledger.spent), turns: ledger.turns, estimate, effective },
+      );
+    }
     mergeSave(state, config.stateFile);
-    return { ok: true, effective, breakdown, stale: true, stage: state.stage };
+    return {
+      ok: true, effective, breakdown, stale: true, blind: true, stage: state.stage, estimate,
+    };
+  }
+
+  // A fresh baseline ends the blind spot; one line is enough to show it.
+  if (state.alert) {
+    state.alert = null;
+    log('usage baseline is fresh again - blind-spot alert cleared');
   }
 
   // Eligibility gate: a personal login may never cause a new application when
@@ -855,6 +1111,15 @@ async function main() {
     return;
   }
 
+  if (args['alert-test']) {
+    // Lets the user check that a blind-spot alert actually reaches the desktop,
+    // without waiting for one to happen.
+    await showToast('Qoder 额度监控', '这是一条测试通知：额度基线过期时你会看到这样的提示。');
+    log('test notification spawned');
+    console.log('TEST_ALERT_SENT');
+    return;
+  }
+
   if (args.reset) {
     const state = loadState(config.stateFile);
     state.stage = 'idle';
@@ -863,6 +1128,9 @@ async function main() {
     state.appliedAt = null;
     state.applicationId = null;
     state.appliedCap = null;
+    state.lastAlertAt = null;
+    state.lastAlertKind = null;
+    state.alert = null;
     state.note = 'manually reset';
     saveState(state, config.stateFile);
     releaseLock(config.lockFile);

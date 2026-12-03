@@ -3,7 +3,7 @@
  * Uses a synthetic log file and a stub submission script, so nothing is
  * submitted to the real portal and no real quota is involved.
  */
-import { mkdirSync, writeFileSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, rmSync, existsSync, readFileSync, utimesSync, renameSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -78,6 +78,9 @@ function runWatcher(extraArgs = [], extraEnv = {}) {
         QODER_CREDIT_WATCH_LOG_FILE: join(TMP, 'watch.log'),
         QODER_CREDIT_APPLY_LOG_FILE: join(TMP, 'apply.log'),
         QODER_CREDIT_APPLY_SCRIPT: STUB,
+        // Hermetic: never read the real Qoder ledger, never notify the desktop.
+        QODER_CREDIT_LEDGER: '0',
+        QODER_CREDIT_ALERT_TOAST: '0',
         // The tests must not depend on Qoder Desktop actually running.
         QODER_CREDIT_GUARD: '0',
         ...extraEnv,
@@ -103,6 +106,8 @@ function runTick(env = {}, extraArgs = []) {
       QODER_CREDIT_WATCH_LOG_FILE: join(TMP, 'watch.log'),
       QODER_CREDIT_APPLY_LOG_FILE: join(TMP, 'apply.log'),
       QODER_CREDIT_APPLY_SCRIPT: STUB,
+      QODER_CREDIT_LEDGER: '0',
+      QODER_CREDIT_ALERT_TOAST: '0',
       ...env,
     },
   });
@@ -438,6 +443,133 @@ writeSnapshot(90, 1798214400000, 2000, 'personal_standard');
 runWatcher();
 check('a pending trigger is demoted for a personal login', state().stage === 'idle', JSON.stringify(state()));
 check('a demoted trigger does not dispatch', !state().dispatchedAt, JSON.stringify(state()));
+
+// ---------------------------------------------------------------------------
+// Blind-spot alerting (Qoder 0.6+ writes the usage line on demand, not per turn)
+// ---------------------------------------------------------------------------
+const { DatabaseSync } = await import('node:sqlite');
+
+/** Build a synthetic stand-in for Qoder's own per-turn credit ledger. */
+function makeLedger(rows) {
+  const file = join(TMP, 'ledger.sqlite');
+  rmSync(file, { force: true });
+  const db = new DatabaseSync(file);
+  db.exec(`create table chat_session_messages (
+    session_id text, turn_id text, role text, created_at integer, turn_credits real
+  )`);
+  const insert = db.prepare(
+    'insert into chat_session_messages (session_id, turn_id, role, created_at, turn_credits) values (?,?,?,?,?)',
+  );
+  rows.forEach((row, i) => insert.run('s', `t${i}`, 'assistant', row.at, row.credits));
+  db.close();
+  return file;
+}
+
+/** The newest snapshot line, with a chosen log timestamp. */
+function writeSnapshotAt(remaining, isoTs, expiresAt = 1798214400000, cap = 2000) {
+  writeSnapshot(remaining, expiresAt, cap);
+  const log = join(LOG_DIR, 'main.log');
+  const rewritten = readFileSync(log, 'utf8').replace(/^\[[^\]]+\]/, `[${isoTs}]`);
+  writeFileSync(log, rewritten, 'utf8');
+  return rewritten;
+}
+
+const ledgerEnv = (file) => ({
+  QODER_CREDIT_LEDGER: '1',
+  QODER_CREDIT_LEDGER_DB: file,
+  QODER_CREDIT_MAX_SNAPSHOT_AGE_HOURS: '1',
+});
+
+// 22) an old baseline plus real local consumption is a blind spot: alert, never apply.
+resetState();
+const spentAt = Date.now() - 5 * 60 * 1000;
+const ledger22 = makeLedger([
+  { at: spentAt, credits: 120 },
+  { at: spentAt, credits: 60 },
+  { at: spentAt, credits: 20 },
+]);
+writeSnapshotAt(900, new Date(Date.now() - 180 * 60 * 1000).toISOString());
+const alert22 = join(TMP, 'alert22.log');
+runWatcher(['--log-file', alert22], ledgerEnv(ledger22));
+check('blind spot does not dispatch', !state().dispatchedAt && !existsSync(LOCK), JSON.stringify(state()));
+check('blind spot stays idle', state().stage === 'idle', JSON.stringify(state()));
+check('blind spot raises an alert', state().alert && state().alert.kind === 'blind-spot', JSON.stringify(state().alert));
+check('blind spot alert counts the ledger', state().alert && state().alert.spent === 200 && state().alert.turns === 3, JSON.stringify(state().alert));
+check('blind spot alert estimates the balance', state().alert && state().alert.estimate === 700, JSON.stringify(state().alert));
+check('blind spot alert is logged', readFileSync(alert22, 'utf8').includes('ALERT[blind-spot]'), readFileSync(alert22, 'utf8').slice(-240));
+
+// 23) an old baseline with nothing consumed is not a blind spot: no nagging.
+resetState();
+const ledger23 = makeLedger([]);
+writeSnapshotAt(900, new Date(Date.now() - 180 * 60 * 1000).toISOString());
+runWatcher([], ledgerEnv(ledger23));
+check('idle stale baseline raises no alert', !state().alert, JSON.stringify(state().alert));
+check('idle stale baseline still does not dispatch', !state().dispatchedAt, JSON.stringify(state()));
+
+// 24) the ledger must never drive a trigger on its own: a fresh baseline wins.
+resetState();
+writeSnapshot(900, 1798214400000);
+const ledger24 = makeLedger([{ at: Date.now() - 60000, credits: 800 }]);
+writeFileSync(watchLogPath, '', 'utf8');
+runWatcher([], ledgerEnv(ledger24));
+check('fresh baseline ignores ledger spend', state().stage === 'idle', JSON.stringify(state()));
+check('fresh baseline does not dispatch', !state().dispatchedAt, JSON.stringify(state()));
+check('fresh baseline clears the alert', !state().alert, JSON.stringify(state().alert));
+
+// 25) the alert is throttled per kind, so a burst cannot spam the desktop.
+resetState();
+patchState({ snapshotAt: null, lastAlertAt: null, lastAlertKind: null, alert: null });
+writeSnapshotAt(900, new Date(Date.now() - 180 * 60 * 1000).toISOString());
+const alert25a = join(TMP, 'alert25a.log');
+const alert25b = join(TMP, 'alert25b.log');
+runWatcher(['--log-file', alert25a], ledgerEnv(ledger22));
+runWatcher(['--log-file', alert25b], ledgerEnv(ledger22));
+const alertLines = (readFileSync(alert25a, 'utf8').match(/ALERT\[blind-spot\]/g) ?? []).length
+  + (readFileSync(alert25b, 'utf8').match(/ALERT\[blind-spot\]/g) ?? []).length;
+check('repeated blind spot alerts only once', alertLines === 1, `count=${alertLines}`);
+resetState();
+patchState({ lastAlertAt: new Date().toISOString(), lastAlertKind: 'blind-spot', snapshotAt: null, alert: null });
+runWatcher([], ledgerEnv(ledger22));
+check('throttled alert keeps the state record', state().alert && state().alert.kind === 'blind-spot', JSON.stringify(state().alert));
+
+// 26) no snapshot in the current session, but a recent one in an older log dir:
+//     the baseline is recovered instead of declaring the monitor blind.
+resetState();
+rmSync(join(TMP, 'logs'), { recursive: true, force: true });
+const olderDir = join(TMP, 'logs', 'aaa-older-session');
+const newestDir = join(TMP, 'logs', 'zzz-newest-session');
+mkdirSync(olderDir, { recursive: true });
+mkdirSync(newestDir, { recursive: true });
+mkdirSync(LOG_DIR, { recursive: true });
+writeSnapshot(100, 1798214400000);
+renameSync(join(LOG_DIR, 'main.log'), join(olderDir, 'main.log'));
+writeFileSync(join(newestDir, 'main.log'), '[now] [INFO] [main] unrelated line\n', 'utf8');
+const stamp = Date.now();
+utimesSync(join(olderDir, 'main.log'), new Date(stamp - 60000), new Date(stamp - 60000));
+utimesSync(join(newestDir, 'main.log'), new Date(stamp), new Date(stamp));
+runWatcher();
+check('baseline recovered from an older session log', state().stage !== 'idle', JSON.stringify(state()));
+check('recovered baseline dispatches', Boolean(state().dispatchedAt), JSON.stringify(state()));
+
+// 27) no baseline at all while credits are being spent: say so instead of idling.
+resetState();
+patchState({ snapshotAt: null, lastAlertAt: null, lastAlertKind: null, alert: null });
+writeFileSync(join(olderDir, 'main.log'), '[now] [INFO] [main] unrelated line\n', 'utf8');
+utimesSync(join(olderDir, 'main.log'), new Date(stamp), new Date(stamp));
+const ledger27 = makeLedger([{ at: Date.now() - 30000, credits: 90 }]);
+const alert27 = join(TMP, 'alert27.log');
+const noBase = runWatcher(['--log-file', alert27], ledgerEnv(ledger27));
+check('missing baseline is reported blind', /"blind": true/.test(noBase.stdout), noBase.stdout.slice(-320));
+check('missing baseline never dispatches', !state().dispatchedAt, JSON.stringify(state()));
+check('missing baseline alerts while spending', state().alert && state().alert.kind === 'no-baseline', JSON.stringify(state().alert));
+check('missing baseline alert is logged', readFileSync(alert27, 'utf8').includes('ALERT[no-baseline]'), readFileSync(alert27, 'utf8').slice(-240));
+
+// 28) no baseline and no consumption either: log the gap, do not nag.
+resetState();
+patchState({ snapshotAt: null, lastAlertAt: null, lastAlertKind: null, alert: null });
+runWatcher([], ledgerEnv(makeLedger([])));
+check('quiet gap raises no alert', !state().alert, JSON.stringify(state().alert));
+check('quiet gap still reports blind', !state().dispatchedAt, JSON.stringify(state()));
 
 if (!process.env.KEEP_TMP) rmSync(TMP, { recursive: true, force: true });
 console.log(failures.length === 0 ? '\nALL TESTS PASSED' : `\nFAILED: ${failures.join(', ')}`);

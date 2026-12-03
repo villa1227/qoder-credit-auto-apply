@@ -6,7 +6,19 @@
     "durationMs": 40000
   },
   "heartbeatAliveMs": 300000,
-  "maxSnapshotAgeHours": 6,
+  "maxSnapshotAgeHours": 1,
+  "ledger": {
+    "enabled": true,
+    "dbFile": null
+  },
+  "alert": {
+    "enabled": true,
+    "toast": true,
+    "staleMinutes": 40,
+    "creditFloor": 40,
+    "turnFloor": 2,
+    "throttleMinutes": 180
+  },
   "maxLogBytes": 1048576,
   "keepLogBytes": 262144,
   "artifactMaxBytes": 20971520,
