@@ -398,10 +398,14 @@ function findQuotaSnapshot(config) {
   return { entry, snapshot: null };
 }
 
-/** Read the tail of a log file and return the newest quota snapshot. */
-function readQuotaSnapshot(logFile) {
+/**
+ * Read the tail of a log file and return the newest quota snapshot. The caller
+ * passes a smaller budget when scanning older sessions, where a full 8 MB read
+ * per candidate would be wasteful.
+ */
+function readQuotaSnapshot(logFile, bytes = 8 * 1024 * 1024) {
   const size = statSync(logFile).size;
-  const maxBytes = 8 * 1024 * 1024;
+  const maxBytes = Number(bytes) > 0 ? Number(bytes) : 8 * 1024 * 1024;
   const start = Math.max(0, size - maxBytes);
   const fd = openSync(logFile, 'r');
   let text = '';
